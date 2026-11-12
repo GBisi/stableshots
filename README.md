@@ -1,5 +1,7 @@
 # StableShots
 
+**Q-SE 2027 StableSwap handoff replication:** see [QSE2027_REPRODUCIBILITY.md](QSE2027_REPRODUCIBILITY.md) for the exact research branch, raw-data checks, and commands to regenerate the current paper tables and figures. The default branch does not contain the handoff policy-matrix experiment.
+
 StableShots is an online shot-stopping rule for static quantum-circuit execution. It consumes measurement counts in batches and stops after repeated evidence that the cumulative empirical output distribution has stabilized.
 
 This repository includes an interactive demo artifact for the ICSOC 2026 Demonstrations and Resources track. The demo exposes the existing StableShots controller, its decision history, fixed-budget comparisons, and the tamper-evident audit log through a browser interface.

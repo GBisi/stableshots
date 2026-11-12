@@ -1,0 +1,40 @@
+name: Reproduce Q-SE 2027 StableSwap paper
+
+on:
+  push:
+    branches: [research/qpu-handoff-policy-matrix]
+    paths:
+      - experiments/reproduce_qse2027_paper.py
+      - experiments/analyze_qse2027_simplified.py
+      - experiments/plot_qse2027_simplified.py
+      - QSE2027_REPRODUCIBILITY.md
+      - .github/workflows/qse2027-paper-reproduction.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Recompute current-paper results from raw records
+        run: uv run python experiments/reproduce_qse2027_paper.py
+      - name: Verify legacy analysis still runs
+        run: |
+          uv run python experiments/analyze_qse2027_simplified.py
+          uv run python experiments/plot_qse2027_simplified.py
+      - name: Archive reproduced tables and figures
+        uses: actions/upload-artifact@v4
+        with:
+          name: qse2027-reproduction
+          path: results/qpu_handoff_policy_matrix/paper_qse2027/

@@ -55,9 +55,9 @@ def qpu_handles():
 
 
 def setup_axis(ax, ylabel):
-    ax.set_xlim(8, 102)
+    ax.set_xlim(0, 102)
     ax.set_xticks([10, 25, 50, 75, 90, 100])
-    ax.set_xlabel("Execution progress (%)")
+    ax.set_xlabel("Schematic handoff stage (%)")
     ax.set_ylabel(ylabel)
     ax.grid(axis="y", linewidth=.35, alpha=.35)
 

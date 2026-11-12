@@ -48,6 +48,11 @@ def main() -> None:
         type=Path,
         default=Path("results/qpu_handoff_policy_matrix/analysis_v7_qse2027"),
     )
+    p.add_argument(
+        "--baseline-handoff", type=Path,
+        default=Path("results/qpu_handoff_baseline/raw/handoff_runs.csv"),
+        help="completed source prefixes at injected failures",
+    )
     args = p.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -76,6 +81,7 @@ def main() -> None:
     # the injected failure point.  Final StableShots+keep outcomes match the
     # policy-matrix runs; here we use the baseline only for the start point of
     # the paper trajectories.
+    baseline_handoff = pd.read_csv(args.baseline_handoff)
     prefix = baseline_handoff.copy()
     prefix["source"] = clean_backend(prefix.source_backend)
     prefix["failure"] = prefix.failure_fraction.astype(float)
