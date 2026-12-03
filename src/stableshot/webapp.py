@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import time
+from collections import Counter
+from types import SimpleNamespace
 
 import altair as alt
 import pandas as pd
@@ -21,7 +24,7 @@ from stableshot.demo import (
     select_distribution_outcomes,
     tamper_events,
 )
-from stableshot.main import StableShotsConfig
+from stableshot.main import StableShotsConfig, iter_execution_batches, tvd
 from stableshot.qsimbench_source import materialize_qsimbench_scenario, qsimbench_catalog
 from stableshot.replay import available_scenarios, load_bundled_scenario
 
@@ -49,14 +52,24 @@ def _check_rows(audit) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _decision_history_chart(checks: pd.DataFrame, execution):
+def _decision_history_chart(
+    checks: pd.DataFrame,
+    execution,
+    *,
+    stopped: bool = True,
+    x_max: int | None = None,
+):
     shot_axis = alt.Axis(
         title="Cumulative shots",
         format=",d",
         tickCount=12,
         labelOverlap=True,
     )
-    shot_x = alt.X("shots:Q", axis=shot_axis)
+    shot_x = alt.X(
+        "shots:Q",
+        axis=shot_axis,
+        scale=alt.Scale(domain=[0, int(x_max)]) if x_max else alt.Undefined,
+    )
 
     marginal = (
         alt.Chart(checks)
@@ -101,6 +114,15 @@ def _decision_history_chart(checks: pd.DataFrame, execution):
             ],
         )
     )
+
+    if not stopped:
+        # Step-by-step view before the stop: no stop marker, epsilon as a full-width rule.
+        epsilon_rule = (
+            alt.Chart(checks.iloc[[-1]][["epsilon"]])
+            .mark_rule(strokeDash=[7, 5], strokeWidth=2)
+            .encode(y=alt.Y("epsilon:Q"))
+        )
+        return (marginal + epsilon_rule + passed).properties(height=390).interactive()
 
     stop_frame = pd.DataFrame(
         {
@@ -150,8 +172,10 @@ def _decision_history_chart(checks: pd.DataFrame, execution):
 
 
 
-def _render_cumulative_distribution(execution) -> None:
+def _render_cumulative_distribution(execution, fixed_round: int | None = None) -> None:
     iterations = distribution_iterations(execution.audit)
+    if fixed_round is not None:
+        iterations = [item for item in iterations if int(item["round_index"]) <= int(fixed_round)]
     if not iterations:
         st.info("No accepted batches are available for cumulative-distribution inspection.")
         return
@@ -167,15 +191,18 @@ def _render_cumulative_distribution(execution) -> None:
         for item in iterations
     }
     round_options = [int(item["round_index"]) for item in iterations]
-    selected_round = st.select_slider(
-        "Iteration",
-        options=round_options,
-        value=round_options[-1],
-        format_func=lambda round_index: (
-            f"Round {round_index} · {shots_by_round[int(round_index)]:,} shots"
-        ),
-        key=f"distribution-round-{execution.audit.run_id}",
-    )
+    if fixed_round is None:
+        selected_round = st.select_slider(
+            "Iteration",
+            options=round_options,
+            value=round_options[-1],
+            format_func=lambda round_index: (
+                f"Round {round_index} · {shots_by_round[int(round_index)]:,} shots"
+            ),
+            key=f"distribution-round-{execution.audit.run_id}",
+        )
+    else:
+        selected_round = round_options[-1]
     try:
         current = cumulative_distribution_snapshot(execution.audit, int(selected_round))
     except (ValueError, KeyError) as exc:
@@ -832,6 +859,267 @@ def _render_audit(execution) -> None:
             )
 
 
+def _posthoc_error_curve(scenario, config) -> pd.DataFrame:
+    """TVD between the cumulative counts after each batch and the reference (evaluation only).
+
+    The reference distribution is never visible to the online controller; this curve only
+    shows what the user would have gained by spending more shots.
+    """
+    if scenario.reference_counts is None:
+        return pd.DataFrame(columns=["shots", "error"])
+    cumulative: Counter = Counter()
+    rows = []
+    shots = 0
+    for batch_shots, batch_counts in iter_execution_batches(
+        scenario.batches, config.batch_size, config.max_shots
+    ):
+        cumulative.update(batch_counts)
+        shots += int(batch_shots)
+        rows.append({"shots": shots, "error": tvd(cumulative, scenario.reference_counts)})
+    return pd.DataFrame(rows)
+
+
+def _posthoc_error_chart(curve: pd.DataFrame, current_shots: int, stop_shots, cap: int, x_max: int):
+    x = alt.X(
+        "shots:Q",
+        axis=alt.Axis(title="Cumulative shots", format=",d", tickCount=10, labelOverlap=True),
+        scale=alt.Scale(domain=[0, int(x_max)]),
+    )
+    y = alt.Y("error:Q", title="TVD to reference (evaluation only)", axis=alt.Axis(format=".3f"))
+    seen = curve[curve["shots"] <= current_shots]
+    layers = alt.Chart(seen).mark_line(point=True, strokeWidth=2).encode(
+        x=x,
+        y=y,
+        tooltip=[
+            alt.Tooltip("shots:Q", title="Shots", format=","),
+            alt.Tooltip("error:Q", title="TVD to reference", format=".5f"),
+        ],
+    )
+    if stop_shots is not None:
+        future = curve[curve["shots"] >= stop_shots]
+        layers = layers + alt.Chart(future).mark_line(
+            strokeDash=[3, 4], strokeWidth=2, color="#9a9a9a"
+        ).encode(x=x, y=y)
+        marks = pd.DataFrame(
+            {
+                "shots": [int(stop_shots), int(cap)],
+                "label": [f"STOP · {int(stop_shots):,}", f"cap · {int(cap):,}"],
+                "color": ["#ff4b4b", "#777777"],
+            }
+        )
+        layers = layers + alt.Chart(marks).mark_rule(strokeDash=[4, 4], strokeWidth=2).encode(
+            x=x, color=alt.Color("color:N", scale=None)
+        )
+        layers = layers + alt.Chart(marks).mark_text(
+            align="right", baseline="top", dx=-6, dy=8, fontWeight="bold"
+        ).encode(x=x, y=alt.value(0), text="label:N", color=alt.Color("color:N", scale=None))
+    return layers.properties(height=300)
+
+
+def _set_step(value: int) -> None:
+    st.session_state["step_round"] = int(value)
+
+
+def _set_view(mode: str) -> None:
+    st.session_state["view_mode"] = mode
+
+
+def _render_step(execution, scenario, config) -> None:
+    """Show the finished replay one batch at a time.
+
+    The replay is deterministic and the controller is sequential, so the audit events up to
+    round N are exactly what the controller knew after N batches. The whole run is computed
+    once, but only the events up to the current step are displayed.
+    """
+    audit = execution.audit
+    rounds = [int(item["round_index"]) for item in distribution_iterations(audit)]
+    if not rounds:
+        st.info("No batch was accepted in this run.")
+        return
+    last_round = rounds[-1]
+    step = min(max(int(st.session_state.get("step_round", rounds[0])), rounds[0]), last_round)
+    st.session_state["step_round"] = step
+
+    visible = [
+        event
+        for event in audit.events
+        if int(event.get("payload", {}).get("round_index", 0)) <= step
+    ]
+    batches = [e["payload"] for e in visible if e["event_type"] == "batch_accepted"]
+    checks = [e["payload"] for e in visible if e["event_type"] == "stability_check"]
+    stop = next((e["payload"] for e in visible if e["event_type"] == "stop_decision"), None)
+    finished = stop is not None
+    current_batch = batches[-1]
+    current_check = checks[-1] if checks and int(checks[-1]["round_index"]) == step else None
+    streak = int(checks[-1]["streak_after"]) if checks else 0
+
+    st.subheader("Step by step")
+    st.caption(
+        "The replay is deterministic: the run is computed once, but only what the controller "
+        "had seen up to the current batch is shown."
+    )
+
+    prev_col, next_col, end_col, restart_col, play_col, delay_col = st.columns([1, 1.3, 1.2, 1, 1, 1.6])
+    prev_col.button(
+        "← Previous",
+        key="step-prev",
+        disabled=step <= rounds[0],
+        on_click=_set_step,
+        args=(step - 1,),
+        use_container_width=True,
+    )
+    next_col.button(
+        "Next batch →",
+        key="step-next",
+        type="primary",
+        disabled=finished,
+        on_click=_set_step,
+        args=(step + 1,),
+        use_container_width=True,
+    )
+    end_col.button(
+        "Run to the end",
+        key="step-end",
+        disabled=finished,
+        on_click=_set_step,
+        args=(last_round,),
+        use_container_width=True,
+    )
+    restart_col.button(
+        "Restart",
+        key="step-restart",
+        on_click=_set_step,
+        args=(rounds[0],),
+        use_container_width=True,
+    )
+    auto_play = play_col.toggle("Auto-play", key="step-autoplay")
+    delay = delay_col.slider(
+        "Seconds per batch",
+        min_value=0.2,
+        max_value=3.0,
+        value=1.0,
+        step=0.1,
+        key="step-delay",
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Batch", step)
+    col2.metric(
+        "Shots so far",
+        f"{int(current_batch['total_shots']):,}",
+        help=f"Shot cap: {config.max_shots:,}",
+    )
+    col3.metric(
+        "Marginal TVD",
+        "-" if not checks else f"{float(checks[-1]['delta']):.5f}",
+        help="TVD between the current cumulative distribution and the one "
+        f"{config.lookback_batches} batches ago.",
+    )
+    col4.metric("Stable streak", f"{streak} / {config.stability}")
+
+    if finished:
+        message = (
+            f"STOP · {stop['reason_code']} · {int(stop['total_shots']):,} shots. "
+            f"{stop['reason_text']}"
+        )
+        (st.success if stop["reason_code"] == "stable" else st.warning)(message)
+    elif current_check is not None:
+        delta = float(current_check["delta"])
+        epsilon = float(current_check["epsilon"])
+        if current_check["comparison_passed"]:
+            st.info(
+                f"Check passed: TVD {delta:.5f} ≤ epsilon {epsilon:g}. "
+                f"Stable streak {streak} of {config.stability}."
+            )
+        else:
+            st.info(f"Check failed: TVD {delta:.5f} > epsilon {epsilon:g}. Stable streak reset to 0.")
+    else:
+        st.info(
+            f"No check yet: the first TVD comparison needs {config.lookback_batches + 1} batches "
+            f"(current distribution vs {config.lookback_batches} batches ago)."
+        )
+
+    current_shots = int(current_batch["total_shots"])
+    # While running the horizontal axis follows the shots seen so far; after the stop it spans the whole cap.
+    x_max = config.max_shots if finished else max(int(current_shots * 1.25), 4 * config.batch_size)
+
+    check_frame = _check_rows(SimpleNamespace(events=visible))
+    if not check_frame.empty:
+        st.subheader("Decision history")
+        st.altair_chart(
+            _decision_history_chart(
+                check_frame,
+                execution,
+                stopped=finished,
+                x_max=x_max,
+            ),
+            use_container_width=True,
+        )
+        st.caption(
+            "Solid line: marginal TVD · dashed horizontal line: epsilon · diamonds: passing checks."
+        )
+
+    show_error = st.checkbox(
+        "Show the error to the reference (evaluation only, hidden from the controller)",
+        value=True,
+        key="step-show-error",
+        help="TVD between the cumulative counts and the reference distribution. It illustrates the "
+        "diminishing returns that StableShots detects without knowing the reference.",
+    )
+    if show_error:
+        curve = _posthoc_error_curve(scenario, config)
+        if curve.empty:
+            st.info("This scenario has no reference distribution.")
+        else:
+            st.subheader("What the extra shots would have bought")
+            st.altair_chart(
+                _posthoc_error_chart(
+                    curve,
+                    current_shots,
+                    int(stop["total_shots"]) if finished else None,
+                    config.max_shots,
+                    x_max,
+                ),
+                use_container_width=True,
+            )
+            if finished:
+                at_stop = float(curve[curve["shots"] <= int(stop["total_shots"])]["error"].iloc[-1])
+                saved = 1.0 - int(stop["total_shots"]) / config.max_shots
+                st.caption(
+                    f"At the stop the error is {at_stop:.4f} with {int(stop['total_shots']):,} of "
+                    f"{config.max_shots:,} shots ({saved:.0%} of the cap not spent). The grey dashed line shows what "
+                    "continuing would have done. When the reference is the full stream itself, the curve "
+                    "ends at 0 by construction: read the flattening, not the endpoint."
+                )
+            else:
+                st.caption("The grey continuation appears after the stop.")
+
+    _render_cumulative_distribution(execution, fixed_round=step)
+
+    with st.expander("Audit events recorded so far"):
+        st.dataframe(_audit_event_rows(visible), use_container_width=True, hide_index=True)
+        st.caption("Each event stores the hash of the previous one, so the chain grows with every batch.")
+
+    if finished:
+        posthoc = posthoc_tvd(execution, scenario)
+        st.metric(
+            "Post-hoc TVD to reference",
+            "n/a" if posthoc is None else f"{posthoc:.5f}",
+            help="Evaluation only. The reference distribution is not available to the online stopping controller.",
+        )
+        st.button(
+            "Open full results (Explain, Compare, Audit)",
+            key="step-open-full",
+            on_click=_set_view,
+            args=("full",),
+        )
+
+    if auto_play and not finished:
+        time.sleep(float(delay))
+        st.session_state["step_round"] = step + 1
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="StableShots Demo", page_icon="SS", layout="wide")
     st.title("StableShots: adaptive and auditable shot control")
@@ -858,11 +1146,19 @@ def main() -> None:
     st.sidebar.write(f"Materialized length: {scenario.total_shots:,} shots")
     config = _configuration_controls(scenario)
 
-    if st.sidebar.button("Run execution", type="primary", use_container_width=True):
+    run_full = st.sidebar.button("Run execution", type="primary", use_container_width=True)
+    run_step = st.sidebar.button(
+        "Step by step",
+        use_container_width=True,
+        help="Same policy, advanced one batch at a time: each batch and check appears when you click.",
+    )
+    if run_full or run_step:
         st.session_state["execution"] = execute_demo(scenario, config)
         st.session_state["execution_scenario_id"] = scenario.scenario_id
         st.session_state["execution_config"] = config
         st.session_state.pop("tampered_events", None)
+        st.session_state["view_mode"] = "step" if run_step else "full"
+        st.session_state["step_round"] = 1
 
     execution = st.session_state.get("execution")
     execution_scenario_id = st.session_state.get("execution_scenario_id")
@@ -871,6 +1167,9 @@ def main() -> None:
         return
 
     effective_config = st.session_state.get("execution_config", config)
+    if st.session_state.get("view_mode") == "step":
+        _render_step(execution, scenario, effective_config)
+        return
     execute_tab, explain_tab, compare_tab, audit_tab = st.tabs(
         ["Execute", "Explain", "Compare", "Audit"]
     )
